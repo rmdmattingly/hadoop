@@ -33,6 +33,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.io.compress.zlib.BuiltInGzipDecompressor;
 import org.apache.hadoop.test.LambdaTestUtils;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.util.HashSet;
@@ -42,6 +43,11 @@ public class TestCodecPool {
   private final String LEASE_COUNT_ERR =
       "Incorrect number of leased (de)compressors";
   DefaultCodec codec;
+
+  @BeforeClass
+  public static void beforeClass() {
+    CodecPool.initLeaseCounting();
+  }
 
   @Before
   public void setup() {

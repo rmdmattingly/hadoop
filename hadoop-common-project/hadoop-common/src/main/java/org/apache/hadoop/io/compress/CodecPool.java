@@ -17,11 +17,16 @@
  */
 package org.apache.hadoop.io.compress;
 
-import java.util.HashSet;
-import java.util.HashMap;
+import java.util.Comparator;
+import java.util.NavigableSet;
 import java.util.Set;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.annotation.Nullable;
 
 import org.apache.hadoop.classification.InterfaceAudience;
 import org.apache.hadoop.classification.InterfaceStability;
@@ -47,15 +52,15 @@ public class CodecPool {
    * A global compressor pool used to save the expensive 
    * construction/destruction of (possibly native) decompression codecs.
    */
-  private static final Map<Class<Compressor>, Set<Compressor>> compressorPool =
-    new HashMap<Class<Compressor>, Set<Compressor>>();
-  
+  private static final ConcurrentMap<Class<Compressor>, NavigableSet<Compressor>> compressorPool =
+      new ConcurrentHashMap<>();
+
   /**
    * A global decompressor pool used to save the expensive 
    * construction/destruction of (possibly native) decompression codecs.
    */
-  private static final Map<Class<Decompressor>, Set<Decompressor>> decompressorPool =
-    new HashMap<Class<Decompressor>, Set<Decompressor>>();
+  private static final ConcurrentMap<Class<Decompressor>, NavigableSet<Decompressor>> decompressorPool =
+      new ConcurrentHashMap<>();
 
   private static <T> LoadingCache<Class<T>, AtomicInteger> createCache(
       Class<T> klass) {
@@ -69,58 +74,47 @@ public class CodecPool {
   }
 
   /**
-   * Map to track the number of leased compressors
+   * Map to track the number of leased compressors. Only used in unit tests, kept null otherwise.
    */
-  private static final LoadingCache<Class<Compressor>, AtomicInteger> compressorCounts =
-      createCache(Compressor.class);
+  @Nullable
+  private static LoadingCache<Class<Compressor>, AtomicInteger> compressorCounts = null;
 
    /**
-   * Map to tracks the number of leased decompressors
+   * Map to tracks the number of leased decompressors. Only used in unit tests, kept null otherwise.
    */
-  private static final LoadingCache<Class<Decompressor>, AtomicInteger> decompressorCounts =
-      createCache(Decompressor.class);
+  @Nullable
+  private static LoadingCache<Class<Decompressor>, AtomicInteger> decompressorCounts = null;
 
-  private static <T> T borrow(Map<Class<T>, Set<T>> pool,
-                             Class<? extends T> codecClass) {
-    T codec = null;
-    
-    // Check if an appropriate codec is available
-    Set<T> codecSet;
-    synchronized (pool) {
-      codecSet = pool.get(codecClass);
-    }
-
-    if (codecSet != null) {
-      synchronized (codecSet) {
-        if (!codecSet.isEmpty()) {
-          codec = codecSet.iterator().next();
-          codecSet.remove(codec);
-        }
-      }
-    }
-    
-    return codec;
+  static void initLeaseCounting() {
+    compressorCounts = createCache(Compressor.class);
+    decompressorCounts = createCache(Decompressor.class);
   }
 
-  private static <T> boolean payback(Map<Class<T>, Set<T>> pool, T codec) {
+  private static <T> T borrow(Map<Class<T>, NavigableSet<T>> pool,
+                             Class<? extends T> codecClass) {
+    if (codecClass == null) {
+      return null;
+    }
+
+    // Check if an appropriate codec is available
+    NavigableSet<T> codecSet = pool.get(codecClass);
+    if (codecSet != null) {
+      return codecSet.pollFirst();
+    } else {
+      return null;
+    }
+  }
+
+  private static <T> boolean payback(Map<Class<T>, NavigableSet<T>> pool, T codec) {
     if (codec != null) {
       Class<T> codecClass = ReflectionUtils.getClass(codec);
-      Set<T> codecSet;
-      synchronized (pool) {
-        codecSet = pool.get(codecClass);
-        if (codecSet == null) {
-          codecSet = new HashSet<T>();
-          pool.put(codecClass, codecSet);
-        }
-      }
-
-      synchronized (codecSet) {
-        return codecSet.add(codec);
-      }
+      Set<T> codecSet = pool.computeIfAbsent(codecClass,
+          k -> new ConcurrentSkipListSet<>(Comparator.comparingInt(System::identityHashCode)));
+      return codecSet.add(codec);
     }
     return false;
   }
-  
+
   @SuppressWarnings("unchecked")
   private static <T> int getLeaseCount(
       LoadingCache<Class<T>, AtomicInteger> usageCounts,
@@ -130,7 +124,7 @@ public class CodecPool {
 
   private static <T> void updateLeaseCount(
       LoadingCache<Class<T>, AtomicInteger> usageCounts, T codec, int delta) {
-    if (codec != null) {
+    if (codec != null && usageCounts != null) {
       Class<T> codecClass = ReflectionUtils.getClass(codec);
       usageCounts.getUnchecked(codecClass).addAndGet(delta);
     }
@@ -242,7 +236,10 @@ public class CodecPool {
    * @param codec codec.
    * @return the number of leased.
    */
-  public static int getLeasedCompressorsCount(CompressionCodec codec) {
+  static int getLeasedCompressorsCount(@Nullable CompressionCodec codec) {
+    if (compressorCounts == null) {
+      throw new IllegalStateException("initLeaseCounting() was not called to set up lease counting");
+    }
     return (codec == null) ? 0 : getLeaseCount(compressorCounts,
         codec.getCompressorType());
   }
@@ -254,7 +251,10 @@ public class CodecPool {
    * @param codec codec.
    * @return the number of leased
    */
-  public static int getLeasedDecompressorsCount(CompressionCodec codec) {
+  static int getLeasedDecompressorsCount(@Nullable CompressionCodec codec) {
+    if (decompressorCounts == null) {
+      throw new IllegalStateException("initLeaseCounting() was not called to set up lease counting");
+    }
     return (codec == null) ? 0 : getLeaseCount(decompressorCounts,
         codec.getDecompressorType());
   }
