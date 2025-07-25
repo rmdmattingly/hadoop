@@ -22,6 +22,7 @@ import io.netty.channel.IoEventLoop;
 import io.netty.channel.IoHandle;
 import io.netty.channel.IoRegistration;
 import io.netty.channel.unix.Buffer;
+import io.netty.channel.uring.IoUring;
 import io.netty.channel.uring.IoUringIoEvent;
 import io.netty.channel.uring.IoUringIoOps;
 import org.apache.hadoop.classification.InterfaceAudience;
@@ -251,8 +252,8 @@ class BlockReaderLocal implements BlockReader, IoHandle {
   private int fd = 0;
   private IoRegistration registration;
   private short opsId = Short.MIN_VALUE;
-  private CompletableFuture<Integer> readFuture;
-  private final CompletableFuture<?> registrationFuture = new CompletableFuture<>();
+  private volatile CompletableFuture<Integer> readFuture;
+  private boolean registrationComplete = false;
 
   private BlockReaderLocal(Builder builder) {
     this.replica = builder.replica;
@@ -299,7 +300,7 @@ class BlockReaderLocal implements BlockReader, IoHandle {
     this.blockReaderIoProvider = new BlockReaderIoProvider(
         builder.shortCircuitConf, metrics, TIMER);
 
-    if (useIoUring) {
+    if (useIoUring && IoUring.isAvailable()) {
       try {
         Field intFdField = FileDescriptor.class.getField("fd");
         intFdField.setAccessible(true);
@@ -317,7 +318,7 @@ class BlockReaderLocal implements BlockReader, IoHandle {
     eventLoop.register(this).addListener(f -> {
       if (f.isSuccess()) {
         registration = (IoRegistration) f.getNow();
-        registrationFuture.complete(null);
+        registrationComplete = true;
       }
     });
   }
@@ -484,7 +485,7 @@ class BlockReaderLocal implements BlockReader, IoHandle {
     int total = 0;
     while (buf.hasRemaining()) {
       int nRead;
-      if (buf.isDirect() && useIoUring && registrationFuture.isDone()) {
+      if (buf.isDirect() && useIoUring && registrationComplete) {
         submitAsyncRead(buf);
         nRead = readFuture.join();
         buf.position(buf.position() + nRead);
