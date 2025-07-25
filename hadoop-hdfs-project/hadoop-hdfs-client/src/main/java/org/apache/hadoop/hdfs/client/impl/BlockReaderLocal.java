@@ -719,7 +719,9 @@ class BlockReaderLocal implements BlockReader, IoHandle {
     closed = true;
     LOG.trace("close(filename={}, block={})", filename, block);
     replica.unref();
-    registration.cancel();
+    if (registrationComplete) {
+      registration.cancel();
+    }
     freeDataBufIfExists();
     freeChecksumBufIfExists();
     if (metrics != null) {
