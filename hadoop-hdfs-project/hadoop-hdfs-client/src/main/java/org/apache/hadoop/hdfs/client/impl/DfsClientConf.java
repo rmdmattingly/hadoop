@@ -764,6 +764,8 @@ public class DfsClientConf {
     private final String domainSocketPath;
     private final boolean skipShortCircuitChecksums;
 
+    private final boolean useIoUring;
+
     private final int shortCircuitBufferSize;
     private final boolean shortCircuitLocalReads;
     private final boolean domainSocketDataTraffic;
@@ -831,6 +833,7 @@ public class DfsClientConf {
       skipShortCircuitChecksums = conf.getBoolean(
           Read.ShortCircuit.SKIP_CHECKSUM_KEY,
           Read.ShortCircuit.SKIP_CHECKSUM_DEFAULT);
+      useIoUring = conf.getBoolean(Read.ShortCircuit.USE_IO_URING_KEY, Read.ShortCircuit.USE_IO_URING_DEFAULT);
       shortCircuitBufferSize = conf.getInt(
           Read.ShortCircuit.BUFFER_SIZE_KEY,
           Read.ShortCircuit.BUFFER_SIZE_DEFAULT);
@@ -893,6 +896,10 @@ public class DfsClientConf {
 
     public boolean isShortCircuitLocalReads() {
       return shortCircuitLocalReads;
+    }
+
+    public boolean isUseIoUring() {
+      return useIoUring;
     }
 
     public boolean isScrMetricsEnabled() {

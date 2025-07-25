@@ -446,6 +446,8 @@ public interface HdfsClientConfigKeys {
       boolean DEFAULT = false;
       String  SKIP_CHECKSUM_KEY = PREFIX + "skip.checksum";
       boolean SKIP_CHECKSUM_DEFAULT = false;
+      String  USE_IO_URING_KEY = PREFIX + "use.io.uring";
+      boolean USE_IO_URING_DEFAULT = false;
       String  BUFFER_SIZE_KEY = PREFIX + "buffer.size";
       int     BUFFER_SIZE_DEFAULT = 1024 * 1024;
 

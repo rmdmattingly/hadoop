@@ -17,8 +17,13 @@
  */
 package org.apache.hadoop.hdfs.client.impl;
 
-import org.apache.hadoop.thirdparty.com.google.common.annotations.VisibleForTesting;
-import org.apache.hadoop.thirdparty.com.google.common.base.Preconditions;
+import io.netty.channel.IoEvent;
+import io.netty.channel.IoEventLoop;
+import io.netty.channel.IoHandle;
+import io.netty.channel.IoRegistration;
+import io.netty.channel.unix.Buffer;
+import io.netty.channel.uring.IoUringIoEvent;
+import io.netty.channel.uring.IoUringIoOps;
 import org.apache.hadoop.classification.InterfaceAudience;
 import org.apache.hadoop.fs.ReadOption;
 import org.apache.hadoop.fs.StorageType;
@@ -32,16 +37,21 @@ import org.apache.hadoop.hdfs.server.datanode.BlockMetadataHeader;
 import org.apache.hadoop.hdfs.server.datanode.CachingStrategy;
 import org.apache.hadoop.hdfs.shortcircuit.ClientMmap;
 import org.apache.hadoop.hdfs.shortcircuit.ShortCircuitReplica;
+import org.apache.hadoop.thirdparty.com.google.common.annotations.VisibleForTesting;
+import org.apache.hadoop.thirdparty.com.google.common.base.Preconditions;
 import org.apache.hadoop.util.DataChecksum;
 import org.apache.hadoop.util.DirectBufferPool;
 import org.apache.hadoop.util.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.FileDescriptor;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.EnumSet;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -62,8 +72,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * </ul>
  */
 @InterfaceAudience.Private
-class BlockReaderLocal implements BlockReader {
+class BlockReaderLocal implements BlockReader, IoHandle {
   static final Logger LOG = LoggerFactory.getLogger(BlockReaderLocal.class);
+  private static final byte IORING_OP_READ = 22;
 
   private static final DirectBufferPool bufferPool = new DirectBufferPool();
 
@@ -236,6 +247,13 @@ class BlockReaderLocal implements BlockReader {
    */
   private StorageType storageType;
 
+  private final boolean useIoUring;
+  private int fd = 0;
+  private IoRegistration registration;
+  private short opsId = Short.MIN_VALUE;
+  private CompletableFuture<Integer> readFuture;
+  private final CompletableFuture<?> registrationFuture = new CompletableFuture<>();
+
   private BlockReaderLocal(Builder builder) {
     this.replica = builder.replica;
     this.dataIn = replica.getDataStream().getChannel();
@@ -264,6 +282,7 @@ class BlockReaderLocal implements BlockReader {
       this.zeroReadaheadRequested = false;
     }
     this.maxReadaheadLength = maxReadaheadChunks * bytesPerChecksum;
+    this.useIoUring = builder.shortCircuitConf.isUseIoUring();
     this.storageType = builder.storageType;
 
     if (builder.shortCircuitConf.isScrMetricsEnabled()) {
@@ -279,6 +298,28 @@ class BlockReaderLocal implements BlockReader {
 
     this.blockReaderIoProvider = new BlockReaderIoProvider(
         builder.shortCircuitConf, metrics, TIMER);
+
+    if (useIoUring) {
+      try {
+        Field intFdField = FileDescriptor.class.getField("fd");
+        intFdField.setAccessible(true);
+        fd = intFdField.getInt(builder.replica.getDataStream().getFD());
+
+        registerWithIoUringEventLoop();
+      } catch (Exception e) {
+        LOG.error("Failed to initialize io_uring support, will fall back to synchronous system calls", e);
+      }
+    }
+  }
+
+  private void registerWithIoUringEventLoop() {
+    IoEventLoop eventLoop = DFSEventLoop.getEventLoop();
+    eventLoop.register(this).addListener(f -> {
+      if (f.isSuccess()) {
+        registration = (IoRegistration) f.getNow();
+        registrationFuture.complete(null);
+      }
+    });
   }
 
   private synchronized void createDataBufIfNeeded() {
@@ -442,12 +483,56 @@ class BlockReaderLocal implements BlockReader {
     freeChecksumBufIfExists();
     int total = 0;
     while (buf.hasRemaining()) {
-      int nRead = blockReaderIoProvider.read(dataIn, buf, dataPos);
+      int nRead;
+      if (buf.isDirect() && useIoUring && registrationFuture.isDone()) {
+        submitAsyncRead(buf);
+        nRead = readFuture.join();
+        buf.position(buf.position() + nRead);
+        LOG.trace("readWithoutBounceBuffer(buf.remaining={}, block={}, filename={}): completed io_uring read",
+                buf.remaining(), block, filename);
+      } else {
+        nRead = blockReaderIoProvider.read(dataIn, buf, dataPos);
+      }
       if (nRead <= 0) break;
       dataPos += nRead;
       total += nRead;
     }
     return (total == 0 && (dataPos == dataIn.size())) ? -1 : total;
+  }
+
+  private void submitAsyncRead(ByteBuffer buf) {
+    long memoryAddress = Buffer.memoryAddress(buf) + (long)buf.position();
+    int length = buf.remaining();
+    short opId = nextOpsId();
+    readFuture = new CompletableFuture<>();
+    IoUringIoOps op = new IoUringIoOps(IORING_OP_READ, (byte) 0 /* flags */, (short) 0 /* ioPrio */, fd,
+            dataPos, memoryAddress, length, 0, opId /* data */, (short) 0, (short) 0, 0, 0);
+    registration.submit(op);
+
+    LOG.trace("submitAsyncRead(buf.remaining={}, block={}, filename={}, opId={}): submitted IORING_OP_READ",
+            buf.remaining(), block, filename, opId);
+  }
+
+  @Override
+  public void handle(IoRegistration ioRegistration, IoEvent ioEvent) {
+    IoUringIoEvent event = (IoUringIoEvent) ioEvent;
+    byte op = event.opcode();
+    int res = event.res();
+    if (op == IORING_OP_READ) {
+      LOG.trace("handle(block={}, filename={}, opId={}): got result",
+              block, filename, event.data());
+      readFuture.complete(res);
+    }
+  }
+
+  protected final short nextOpsId() {
+    short id = opsId++;
+
+    // We use 0 for "none".
+    if (id == 0) {
+      id = opsId++;
+    }
+    return id;
   }
 
   /**
@@ -633,6 +718,7 @@ class BlockReaderLocal implements BlockReader {
     closed = true;
     LOG.trace("close(filename={}, block={})", filename, block);
     replica.unref();
+    registration.cancel();
     freeDataBufIfExists();
     freeChecksumBufIfExists();
     if (metrics != null) {
