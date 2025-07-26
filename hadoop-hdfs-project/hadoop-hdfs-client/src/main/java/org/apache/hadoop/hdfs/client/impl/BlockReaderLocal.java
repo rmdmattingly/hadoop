@@ -300,15 +300,19 @@ class BlockReaderLocal implements BlockReader, IoHandle {
     this.blockReaderIoProvider = new BlockReaderIoProvider(
         builder.shortCircuitConf, metrics, TIMER);
 
-    if (useIoUring && IoUring.isAvailable()) {
-      try {
-        Field intFdField = FileDescriptor.class.getField("fd");
-        intFdField.setAccessible(true);
-        fd = intFdField.getInt(builder.replica.getDataStream().getFD());
+    if (useIoUring) {
+      if (IoUring.isAvailable()) {
+        try {
+          Field intFdField = FileDescriptor.class.getField("fd");
+          intFdField.setAccessible(true);
+          fd = intFdField.getInt(builder.replica.getDataStream().getFD());
 
-        registerWithIoUringEventLoop();
-      } catch (Exception e) {
-        LOG.error("Failed to initialize io_uring support, will fall back to synchronous system calls", e);
+          registerWithIoUringEventLoop();
+        } catch (Exception e) {
+          LOG.error("Failed to initialize io_uring support, will fall back to synchronous system calls", e);
+        }
+      } else {
+        LOG.warn("io_uring support not available", IoUring.unavailabilityCause());
       }
     }
   }
