@@ -19,11 +19,11 @@ package org.apache.hadoop.hdfs.client.impl;
 
 import io.netty.channel.IoEvent;
 import io.netty.channel.IoEventLoop;
-import io.netty.channel.IoHandle;
 import io.netty.channel.IoRegistration;
 import io.netty.channel.unix.Buffer;
 import io.netty.channel.uring.IoUring;
 import io.netty.channel.uring.IoUringIoEvent;
+import io.netty.channel.uring.IoUringIoHandle;
 import io.netty.channel.uring.IoUringIoOps;
 import org.apache.hadoop.classification.InterfaceAudience;
 import org.apache.hadoop.fs.ReadOption;
@@ -73,7 +73,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * </ul>
  */
 @InterfaceAudience.Private
-class BlockReaderLocal implements BlockReader, IoHandle {
+class BlockReaderLocal implements BlockReader, IoUringIoHandle {
   static final Logger LOG = LoggerFactory.getLogger(BlockReaderLocal.class);
   private static final byte IORING_OP_READ = 22;
 
@@ -323,6 +323,8 @@ class BlockReaderLocal implements BlockReader, IoHandle {
       if (f.isSuccess()) {
         registration = (IoRegistration) f.getNow();
         registrationComplete = true;
+      } else {
+        LOG.error("Failed to register BlockReaderLocal with event loop, io_uring support will not be available", f.cause());
       }
     });
   }
