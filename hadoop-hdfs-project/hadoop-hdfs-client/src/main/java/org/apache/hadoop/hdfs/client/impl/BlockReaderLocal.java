@@ -303,7 +303,7 @@ class BlockReaderLocal implements BlockReader, IoHandle {
     if (useIoUring) {
       if (IoUring.isAvailable()) {
         try {
-          Field intFdField = FileDescriptor.class.getField("fd");
+          Field intFdField = FileDescriptor.class.getDeclaredField("fd");
           intFdField.setAccessible(true);
           fd = intFdField.getInt(builder.replica.getDataStream().getFD());
 
