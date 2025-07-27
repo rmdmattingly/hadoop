@@ -17,13 +17,13 @@
  */
 package org.apache.hadoop.hdfs.client.impl.metrics;
 
-import org.apache.hadoop.thirdparty.com.google.common.annotations.VisibleForTesting;
 import org.apache.hadoop.classification.InterfaceAudience;
 import org.apache.hadoop.metrics2.MetricsSystem;
 import org.apache.hadoop.metrics2.annotation.Metric;
 import org.apache.hadoop.metrics2.annotation.Metrics;
 import org.apache.hadoop.metrics2.lib.DefaultMetricsSystem;
 import org.apache.hadoop.metrics2.lib.MutableRollingAverages;
+import org.apache.hadoop.thirdparty.com.google.common.annotations.VisibleForTesting;
 
 /**
  * This class maintains a metric of rolling average latency for short circuit
@@ -35,13 +35,18 @@ import org.apache.hadoop.metrics2.lib.MutableRollingAverages;
          context="dfs")
 public class BlockReaderLocalMetrics {
 
-  @Metric(value = "short circuit read operation rate", valueName = "LatencyMs")
+  @Metric(value = "synchronous short circuit read operation rate", valueName = "LatencyMs")
   private MutableRollingAverages shortCircuitReadRollingAverages;
+
+  @Metric(value = "io_uring short circuit read operation rate", valueName = "LatencyMs")
+  private MutableRollingAverages shortCircuitIoUringReadRollingAverages;
 
   private static final String SHORT_CIRCUIT_READ_METRIC_REGISTERED_NAME =
       "HdfsShortCircuitReads";
   private static final String SHORT_CIRCUIT_LOCAL_READS_METRIC_VALUE_NAME =
       "ShortCircuitLocalReads";
+  private static final String SHORT_CIRCUIT_LOCAL_READS_IO_URING_METRIC_VALUE_NAME =
+          "ShortCircuitLocalReadsIOUring";
 
   public static BlockReaderLocalMetrics create() {
     MetricsSystem ms = DefaultMetricsSystem.instance();
@@ -58,6 +63,11 @@ public class BlockReaderLocalMetrics {
   public void addShortCircuitReadLatency(final long latency) {
     shortCircuitReadRollingAverages.add(
         SHORT_CIRCUIT_LOCAL_READS_METRIC_VALUE_NAME, latency);
+  }
+
+  public void addShortCircuitIoUringReadLatency(final long latency) {
+    shortCircuitIoUringReadRollingAverages.add(
+            SHORT_CIRCUIT_LOCAL_READS_IO_URING_METRIC_VALUE_NAME, latency);
   }
 
   /**

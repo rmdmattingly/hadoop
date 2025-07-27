@@ -492,11 +492,13 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
     while (buf.hasRemaining()) {
       int nRead;
       if (buf.isDirect() && useIoUring && registrationComplete) {
-        submitAsyncRead(buf);
-        nRead = readFuture.join();
+        nRead = blockReaderIoProvider.timedAsyncRead(() -> {
+          submitAsyncRead(buf);
+          return readFuture.join();
+        });
         buf.position(buf.position() + nRead);
-        LOG.trace("readWithoutBounceBuffer(buf.remaining={}, block={}, filename={}): completed io_uring read",
-                buf.remaining(), block, filename);
+        LOG.trace("readWithoutBounceBuffer(buf.remaining={}, block={}, filename={}): completed IORING_OP_READ of {} bytes",
+                buf.remaining(), block, filename, nRead);
       } else {
         nRead = blockReaderIoProvider.read(dataIn, buf, dataPos);
       }

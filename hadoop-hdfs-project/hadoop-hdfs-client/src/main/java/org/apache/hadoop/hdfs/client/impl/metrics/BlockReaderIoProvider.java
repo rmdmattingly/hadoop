@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -76,6 +77,23 @@ public class BlockReaderIoProvider {
     return nRead;
   }
 
+  public int timedAsyncRead(Callable<Integer> callable) throws IOException {
+    final int nRead;
+    try {
+      if (isEnabled && (ThreadLocalRandom.current().nextInt() < sampleRangeMax)) {
+        long begin = timer.monotonicNow();
+        nRead = callable.call();
+        long latency = timer.monotonicNow() - begin;
+        addAsyncLatency(latency);
+      } else {
+        nRead = callable.call();
+      }
+    } catch (Exception e) {
+      throw new IOException(e);
+    }
+    return nRead;
+  }
+
   private void addLatency(long latency) {
     metrics.addShortCircuitReadLatency(latency);
     if (latency > SLOW_READ_WARNING_THRESHOLD_MS && !isWarningLogged) {
@@ -83,6 +101,17 @@ public class BlockReaderIoProvider {
           "is higher then the threshold (%d ms). Suppressing further warnings" +
           " for this BlockReaderLocal.",
           latency, SLOW_READ_WARNING_THRESHOLD_MS));
+      isWarningLogged = true;
+    }
+  }
+
+  private void addAsyncLatency(long latency) {
+    metrics.addShortCircuitIoUringReadLatency(latency);
+    if (latency > SLOW_READ_WARNING_THRESHOLD_MS && !isWarningLogged) {
+      LOG.warn(String.format("The Short Circuit Local Read latency, %d ms, " +
+                      "is higher then the threshold (%d ms). Suppressing further warnings" +
+                      " for this BlockReaderLocal.",
+              latency, SLOW_READ_WARNING_THRESHOLD_MS));
       isWarningLogged = true;
     }
   }
