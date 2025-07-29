@@ -17,14 +17,7 @@
  */
 package org.apache.hadoop.hdfs.client.impl;
 
-import io.netty.channel.IoEvent;
-import io.netty.channel.IoEventLoop;
-import io.netty.channel.IoRegistration;
-import io.netty.channel.unix.Buffer;
 import io.netty.channel.uring.IoUring;
-import io.netty.channel.uring.IoUringIoEvent;
-import io.netty.channel.uring.IoUringIoHandle;
-import io.netty.channel.uring.IoUringIoOps;
 import org.apache.hadoop.classification.InterfaceAudience;
 import org.apache.hadoop.fs.ReadOption;
 import org.apache.hadoop.fs.StorageType;
@@ -33,6 +26,7 @@ import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys;
 import org.apache.hadoop.hdfs.client.impl.DfsClientConf.ShortCircuitConf;
 import org.apache.hadoop.hdfs.client.impl.metrics.BlockReaderIoProvider;
 import org.apache.hadoop.hdfs.client.impl.metrics.BlockReaderLocalMetrics;
+import org.apache.hadoop.hdfs.client.impl.metrics.DFSIoUringHandle;
 import org.apache.hadoop.hdfs.protocol.ExtendedBlock;
 import org.apache.hadoop.hdfs.server.datanode.BlockMetadataHeader;
 import org.apache.hadoop.hdfs.server.datanode.CachingStrategy;
@@ -52,7 +46,6 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.EnumSet;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -73,9 +66,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * </ul>
  */
 @InterfaceAudience.Private
-class BlockReaderLocal implements BlockReader, IoUringIoHandle {
+class BlockReaderLocal implements BlockReader {
   static final Logger LOG = LoggerFactory.getLogger(BlockReaderLocal.class);
-  private static final byte IORING_OP_READ = 22;
 
   private static final DirectBufferPool bufferPool = new DirectBufferPool();
 
@@ -250,10 +242,7 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
 
   private final boolean useIoUring;
   private int fd = 0;
-  private IoRegistration registration;
-  private short opsId = Short.MIN_VALUE;
-  private volatile CompletableFuture<Integer> readFuture;
-  private boolean registrationComplete = false;
+  private DFSIoUringHandle ioUringHandle;
 
   private BlockReaderLocal(Builder builder) {
     this.replica = builder.replica;
@@ -306,8 +295,7 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
           Field intFdField = FileDescriptor.class.getDeclaredField("fd");
           intFdField.setAccessible(true);
           fd = intFdField.getInt(builder.replica.getDataStream().getFD());
-
-          registerWithIoUringEventLoop();
+          ioUringHandle = DFSIoUringSupport.getHandle();
         } catch (Exception e) {
           LOG.error("Failed to initialize io_uring support, will fall back to synchronous system calls", e);
         }
@@ -315,18 +303,6 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
         LOG.warn("io_uring support not available", IoUring.unavailabilityCause());
       }
     }
-  }
-
-  private void registerWithIoUringEventLoop() {
-    IoEventLoop eventLoop = DFSEventLoop.getEventLoop();
-    eventLoop.register(this).addListener(f -> {
-      if (f.isSuccess()) {
-        registration = (IoRegistration) f.getNow();
-        registrationComplete = true;
-      } else {
-        LOG.error("Failed to register BlockReaderLocal with event loop, io_uring support will not be available", f.cause());
-      }
-    });
   }
 
   private synchronized void createDataBufIfNeeded() {
@@ -491,59 +467,21 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
     int total = 0;
     while (buf.hasRemaining()) {
       int nRead;
-      if (buf.isDirect() && useIoUring && registrationComplete) {
-        nRead = blockReaderIoProvider.timedAsyncRead(() -> {
-          submitAsyncRead(buf);
-          return readFuture.join();
-        });
-        buf.position(buf.position() + nRead);
-        LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect()={}, useIoUring={}, registrationComplete{}): completed IORING_OP_READ of {} bytes",
-                buf.remaining(), block, filename, buf.isDirect(), useIoUring, registrationComplete, nRead);
+      if (buf.isDirect() && useIoUring && ioUringHandle != null) {
+          nRead = blockReaderIoProvider.timedAsyncRead(() -> ioUringHandle.submitAsyncRead(buf, fd, dataPos).join());
+          buf.position(buf.position() + nRead);
+          LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect={}, useIoUring={}): completed IORING_OP_READ of {} bytes",
+                  buf.remaining(), block, filename, buf.isDirect(), useIoUring, nRead);
       } else {
         nRead = blockReaderIoProvider.read(dataIn, buf, dataPos);
-        LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect()={}, useIoUring={}, registrationComplete{}): completed pread of {} bytes",
-                buf.remaining(), block, filename, buf.isDirect(), useIoUring, registrationComplete, nRead);
+        LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect={}, useIoUring={}): completed pread of {} bytes",
+                buf.remaining(), block, filename, buf.isDirect(), useIoUring, nRead);
       }
       if (nRead <= 0) break;
       dataPos += nRead;
       total += nRead;
     }
     return (total == 0 && (dataPos == dataIn.size())) ? -1 : total;
-  }
-
-  private void submitAsyncRead(ByteBuffer buf) {
-    long memoryAddress = Buffer.memoryAddress(buf) + (long)buf.position();
-    int length = buf.remaining();
-    short opId = nextOpsId();
-    readFuture = new CompletableFuture<>();
-    IoUringIoOps op = new IoUringIoOps(IORING_OP_READ, (byte) 0 /* flags */, (short) 0 /* ioPrio */, fd,
-            dataPos, memoryAddress, length, 0, opId /* data */, (short) 0, (short) 0, 0, 0);
-    registration.submit(op);
-
-    LOG.trace("submitAsyncRead(buf.remaining={}, block={}, filename={}, opId={}): submitted IORING_OP_READ",
-            buf.remaining(), block, filename, opId);
-  }
-
-  @Override
-  public void handle(IoRegistration ioRegistration, IoEvent ioEvent) {
-    IoUringIoEvent event = (IoUringIoEvent) ioEvent;
-    byte op = event.opcode();
-    int res = event.res();
-    if (op == IORING_OP_READ) {
-      LOG.trace("handle(block={}, filename={}, opId={}): got result",
-              block, filename, event.data());
-      readFuture.complete(res);
-    }
-  }
-
-  protected final short nextOpsId() {
-    short id = opsId++;
-
-    // We use 0 for "none".
-    if (id == 0) {
-      id = opsId++;
-    }
-    return id;
   }
 
   /**
@@ -622,7 +560,7 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
         } finally {
           buf.limit(oldLimit);
         }
-        LOG.trace("readWithBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect()={}): completed read of {} bytes",
+        LOG.trace("readWithBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect={}): completed read of {} bytes",
                 buf.remaining(), block, filename, buf.isDirect(), nRead);
         if (nRead < maxReadaheadLength) {
           done = true;
@@ -735,9 +673,6 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
     closed = true;
     LOG.trace("close(filename={}, block={})", filename, block);
     replica.unref();
-    if (registrationComplete) {
-      registration.cancel();
-    }
     freeDataBufIfExists();
     freeChecksumBufIfExists();
     if (metrics != null) {
