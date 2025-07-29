@@ -497,10 +497,12 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
           return readFuture.join();
         });
         buf.position(buf.position() + nRead);
-        LOG.trace("readWithoutBounceBuffer(buf.remaining={}, block={}, filename={}): completed IORING_OP_READ of {} bytes",
-                buf.remaining(), block, filename, nRead);
+        LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect()={}, useIoUring={}, registrationComplete{}): completed IORING_OP_READ of {} bytes",
+                buf.remaining(), block, filename, buf.isDirect(), useIoUring, registrationComplete, nRead);
       } else {
         nRead = blockReaderIoProvider.read(dataIn, buf, dataPos);
+        LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect()={}, useIoUring={}, registrationComplete{}): completed pread of {} bytes",
+                buf.remaining(), block, filename, buf.isDirect(), useIoUring, registrationComplete, nRead);
       }
       if (nRead <= 0) break;
       dataPos += nRead;
@@ -620,6 +622,8 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
         } finally {
           buf.limit(oldLimit);
         }
+        LOG.trace("readWithBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect()={}): completed read of {} bytes",
+                buf.remaining(), block, filename, buf.isDirect(), nRead);
         if (nRead < maxReadaheadLength) {
           done = true;
         }
@@ -682,6 +686,8 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
     } else if ((nRead == 0) && (dataPos == dataIn.size())) {
       return -1;
     }
+    LOG.trace("readWithoutBounceBuffer(byte[])(block={}, filename={}): completed read of {} bytes",
+            block, filename, nRead);
     return nRead;
   }
 
@@ -696,6 +702,8 @@ class BlockReaderLocal implements BlockReader, IoUringIoHandle {
     if (dataBuf.remaining() == 0) return -1;
     int toRead = Math.min(dataBuf.remaining(), len);
     dataBuf.get(arr, off, toRead);
+    LOG.trace("readWithBounceBuffer(byte[])(block={}, filename={}): completed read",
+            block, filename);
     return toRead;
   }
 
