@@ -68,10 +68,10 @@ public class DFSIoUringHelper implements Closeable {
         short opId = nextOpsId();
         IoUringIoOps op = new IoUringIoOps(IORING_OP_READ, (byte) 0 /* flags */, (short) 0 /* ioPrio */, fd,
                 dataPos, memoryAddress, length, 0, opId /* data */, (short) 0, (short) 0, 0, 0);
-        registration.submit(op);
 
         CompletableFuture<Integer> future = new CompletableFuture<>();
         opIdToFuture.put(opId, future);
+        registration.submit(op);
 
         LOG.trace("submitAsyncRead(opId={}): submitted IORING_OP_READ", opId);
         return future;
