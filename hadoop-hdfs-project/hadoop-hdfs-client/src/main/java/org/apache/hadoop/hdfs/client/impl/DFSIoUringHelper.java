@@ -70,7 +70,7 @@ public class DFSIoUringHelper implements IoUringIoHandle {
         return future;
     }
 
-    protected final short nextOpsId() {
+    protected synchronized final short nextOpsId() {
         short id = opsId++;
         if (id == 0) {
             id = opsId++;
