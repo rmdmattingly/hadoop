@@ -1,4 +1,4 @@
-package org.apache.hadoop.hdfs.client.impl.metrics;
+package org.apache.hadoop.hdfs.client.impl;
 
 import io.netty.channel.IoEvent;
 import io.netty.channel.IoEventLoop;
@@ -7,32 +7,59 @@ import io.netty.channel.unix.Buffer;
 import io.netty.channel.uring.IoUringIoEvent;
 import io.netty.channel.uring.IoUringIoHandle;
 import io.netty.channel.uring.IoUringIoOps;
-import io.netty.util.collection.ShortObjectHashMap;
-import io.netty.util.collection.ShortObjectMap;
-import org.apache.hadoop.hdfs.client.impl.DFSIoUringSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutionException;
 
-public class DFSIoUringHandle implements IoUringIoHandle {
+public class DFSIoUringHelper implements Closeable {
 
-    private static Logger LOG = LoggerFactory.getLogger(DFSIoUringHandle.class);
+    private static Logger LOG = LoggerFactory.getLogger(DFSIoUringHelper.class);
 
     private static final byte IORING_OP_READ = 22;
 
     private short opsId = Short.MIN_VALUE;
 
-    private final ShortObjectMap<CompletableFuture<Integer>> opIdToFuture;
+    private final Map<Short, CompletableFuture<Integer>> opIdToFuture;
     private final IoRegistration registration;
 
-    public DFSIoUringHandle() throws ExecutionException, InterruptedException {
-        this.opIdToFuture = new ShortObjectHashMap<>();
+    public DFSIoUringHelper() throws ExecutionException, InterruptedException {
+        this.opIdToFuture = new ConcurrentSkipListMap<>();
 
         IoEventLoop eventLoop = DFSIoUringSupport.getEventLoop();
-        this.registration = eventLoop.register(this).get();
+        this.registration = eventLoop.register(new Handle(opIdToFuture)).get();
+    }
+
+    private static class Handle implements IoUringIoHandle {
+
+        private final Map<Short, CompletableFuture<Integer>> opIdToFuture;
+
+        public Handle(Map<Short, CompletableFuture<Integer>> opIdToFuture) {
+            this.opIdToFuture = opIdToFuture;
+        }
+
+        @Override
+        public void handle(IoRegistration registration, IoEvent ioEvent) {
+            IoUringIoEvent event = (IoUringIoEvent) ioEvent;
+            byte op = event.opcode();
+            int res = event.res();
+            short opId = event.data();
+            if (op == IORING_OP_READ) {
+                LOG.trace("handle(opId={}): got result", opId);
+                opIdToFuture.remove(opId).complete(res);
+            }
+        }
+
+        @Override
+        public void close() throws Exception {
+
+        }
     }
 
     public CompletableFuture<Integer> submitAsyncRead(ByteBuffer buf, int fd, long dataPos) {
@@ -50,18 +77,6 @@ public class DFSIoUringHandle implements IoUringIoHandle {
         return future;
     }
 
-    @Override
-    public void handle(IoRegistration registration, IoEvent ioEvent) {
-        IoUringIoEvent event = (IoUringIoEvent) ioEvent;
-        byte op = event.opcode();
-        int res = event.res();
-        short opId = event.data();
-        if (op == IORING_OP_READ) {
-            LOG.trace("handle(opId={}): got result", opId);
-            opIdToFuture.remove(opId).complete(res);
-        }
-    }
-
     protected final short nextOpsId() {
         short id = opsId++;
         if (id == 0) {
@@ -71,7 +86,7 @@ public class DFSIoUringHandle implements IoUringIoHandle {
     }
 
     @Override
-    public void close() throws Exception {
-
+    public void close() throws IOException {
+        registration.cancel();
     }
 }

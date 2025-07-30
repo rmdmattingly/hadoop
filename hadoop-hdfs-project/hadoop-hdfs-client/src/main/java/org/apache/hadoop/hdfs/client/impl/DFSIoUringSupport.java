@@ -5,7 +5,6 @@ import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.SingleThreadIoEventLoop;
 import io.netty.channel.uring.IoUringIoHandler;
 import io.netty.util.concurrent.DefaultThreadFactory;
-import org.apache.hadoop.hdfs.client.impl.metrics.DFSIoUringHandle;
 
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadFactory;
@@ -36,21 +35,21 @@ public class DFSIoUringSupport {
         return eventLoop;
     }
 
-    private static volatile DFSIoUringHandle ioUringHandle;
+    private static volatile DFSIoUringHelper ioUringHelper;
 
-    public static DFSIoUringHandle getHandle() throws ExecutionException, InterruptedException {
-        DFSIoUringHandle handle = ioUringHandle;
-        if (handle != null) {
-            return handle;
+    public static DFSIoUringHelper getHelper() throws ExecutionException, InterruptedException {
+        DFSIoUringHelper helper = ioUringHelper;
+        if (helper != null) {
+            return helper;
         }
         synchronized (DFSIoUringSupport.class) {
-            handle = ioUringHandle;
-            if (handle != null) {
-                return handle;
+            helper = ioUringHelper;
+            if (helper != null) {
+                return helper;
             }
-            handle = new DFSIoUringHandle();
-            ioUringHandle = handle;
+            helper = new DFSIoUringHelper();
+            ioUringHelper = helper;
         }
-        return handle;
+        return helper;
     }
 }

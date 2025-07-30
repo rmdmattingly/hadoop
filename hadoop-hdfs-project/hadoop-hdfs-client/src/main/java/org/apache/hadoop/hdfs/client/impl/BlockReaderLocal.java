@@ -26,7 +26,6 @@ import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys;
 import org.apache.hadoop.hdfs.client.impl.DfsClientConf.ShortCircuitConf;
 import org.apache.hadoop.hdfs.client.impl.metrics.BlockReaderIoProvider;
 import org.apache.hadoop.hdfs.client.impl.metrics.BlockReaderLocalMetrics;
-import org.apache.hadoop.hdfs.client.impl.metrics.DFSIoUringHandle;
 import org.apache.hadoop.hdfs.protocol.ExtendedBlock;
 import org.apache.hadoop.hdfs.server.datanode.BlockMetadataHeader;
 import org.apache.hadoop.hdfs.server.datanode.CachingStrategy;
@@ -240,9 +239,10 @@ class BlockReaderLocal implements BlockReader {
    */
   private StorageType storageType;
 
-  private final boolean useIoUring;
+  private final boolean attemptIoUring;
+  private boolean ioUringSupported;
+  private DFSIoUringHelper ioUringHelper;
   private int fd = 0;
-  private DFSIoUringHandle ioUringHandle;
 
   private BlockReaderLocal(Builder builder) {
     this.replica = builder.replica;
@@ -272,7 +272,7 @@ class BlockReaderLocal implements BlockReader {
       this.zeroReadaheadRequested = false;
     }
     this.maxReadaheadLength = maxReadaheadChunks * bytesPerChecksum;
-    this.useIoUring = builder.shortCircuitConf.isUseIoUring();
+    this.attemptIoUring = builder.shortCircuitConf.isUseIoUring();
     this.storageType = builder.storageType;
 
     if (builder.shortCircuitConf.isScrMetricsEnabled()) {
@@ -289,13 +289,14 @@ class BlockReaderLocal implements BlockReader {
     this.blockReaderIoProvider = new BlockReaderIoProvider(
         builder.shortCircuitConf, metrics, TIMER);
 
-    if (useIoUring) {
+    if (attemptIoUring) {
       if (IoUring.isAvailable()) {
         try {
           Field intFdField = FileDescriptor.class.getDeclaredField("fd");
           intFdField.setAccessible(true);
           fd = intFdField.getInt(builder.replica.getDataStream().getFD());
-          ioUringHandle = DFSIoUringSupport.getHandle();
+          ioUringHelper = DFSIoUringSupport.getHelper();
+          ioUringSupported = true;
         } catch (Exception e) {
           LOG.error("Failed to initialize io_uring support, will fall back to synchronous system calls", e);
         }
@@ -467,15 +468,15 @@ class BlockReaderLocal implements BlockReader {
     int total = 0;
     while (buf.hasRemaining()) {
       int nRead;
-      if (buf.isDirect() && useIoUring && ioUringHandle != null) {
-          nRead = blockReaderIoProvider.timedAsyncRead(() -> ioUringHandle.submitAsyncRead(buf, fd, dataPos).join());
+      if (buf.isDirect() && ioUringSupported) {
+          nRead = blockReaderIoProvider.timedAsyncRead(() -> ioUringHelper.submitAsyncRead(buf, fd, dataPos).join());
           buf.position(buf.position() + nRead);
-          LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect={}, useIoUring={}): completed IORING_OP_READ of {} bytes",
-                  buf.remaining(), block, filename, buf.isDirect(), useIoUring, nRead);
+          LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect={}, ioUringSupported={}): completed IORING_OP_READ of {} bytes",
+                  buf.remaining(), block, filename, buf.isDirect(), ioUringSupported, nRead);
       } else {
         nRead = blockReaderIoProvider.read(dataIn, buf, dataPos);
-        LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect={}, useIoUring={}): completed pread of {} bytes",
-                buf.remaining(), block, filename, buf.isDirect(), useIoUring, nRead);
+        LOG.trace("readWithoutBounceBuffer(ByteBuffer)(buf.remaining={}, block={}, filename={}, buf.isDirect={}, ioUringSupported={}): completed pread of {} bytes",
+                buf.remaining(), block, filename, buf.isDirect(), ioUringSupported, nRead);
       }
       if (nRead <= 0) break;
       dataPos += nRead;
