@@ -7,15 +7,15 @@ import io.netty.channel.unix.Buffer;
 import io.netty.channel.uring.IoUringIoEvent;
 import io.netty.channel.uring.IoUringIoHandle;
 import io.netty.channel.uring.IoUringIoOps;
+import io.netty.util.collection.ShortObjectHashMap;
+import io.netty.util.collection.ShortObjectMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutionException;
 
 public class DFSIoUringHelper implements Closeable {
@@ -26,11 +26,11 @@ public class DFSIoUringHelper implements Closeable {
 
     private short opsId = Short.MIN_VALUE;
 
-    private final Map<Short, CompletableFuture<Integer>> opIdToFuture;
+    private final ShortObjectMap<CompletableFuture<Integer>> opIdToFuture;
     private final IoRegistration registration;
 
     public DFSIoUringHelper() throws ExecutionException, InterruptedException {
-        this.opIdToFuture = new ConcurrentSkipListMap<>();
+        this.opIdToFuture = new ShortObjectHashMap<>();
 
         IoEventLoop eventLoop = DFSIoUringSupport.getEventLoop();
         this.registration = eventLoop.register(new Handle(opIdToFuture)).get();
@@ -38,9 +38,9 @@ public class DFSIoUringHelper implements Closeable {
 
     private static class Handle implements IoUringIoHandle {
 
-        private final Map<Short, CompletableFuture<Integer>> opIdToFuture;
+        private final ShortObjectMap<CompletableFuture<Integer>> opIdToFuture;
 
-        public Handle(Map<Short, CompletableFuture<Integer>> opIdToFuture) {
+        public Handle(ShortObjectMap<CompletableFuture<Integer>> opIdToFuture) {
             this.opIdToFuture = opIdToFuture;
         }
 
@@ -52,7 +52,12 @@ public class DFSIoUringHelper implements Closeable {
             short opId = event.data();
             if (op == IORING_OP_READ) {
                 LOG.trace("handle(opId={}): got result", opId);
-                opIdToFuture.remove(opId).complete(res);
+                CompletableFuture<Integer> future;
+                // map read must happen after map update
+                synchronized (opIdToFuture) {
+                    future = opIdToFuture.remove(opId);
+                }
+                future.complete(res);
             }
         }
 
@@ -70,7 +75,10 @@ public class DFSIoUringHelper implements Closeable {
                 dataPos, memoryAddress, length, 0, opId /* data */, (short) 0, (short) 0, 0, 0);
 
         CompletableFuture<Integer> future = new CompletableFuture<>();
-        opIdToFuture.put(opId, future);
+        // map update must happen-before map read in event loop thread
+        synchronized (opIdToFuture) {
+            opIdToFuture.put(opId, future);
+        }
         registration.submit(op);
 
         LOG.trace("submitAsyncRead(opId={}): submitted IORING_OP_READ", opId);
